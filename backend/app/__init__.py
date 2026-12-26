@@ -1,0 +1,1 @@
+"""BookMind backend application package."""
