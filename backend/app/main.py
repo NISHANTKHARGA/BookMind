@@ -74,6 +74,21 @@ async def app_error_handler(request: Request, exc: AppError):
     )
 
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    # Keeps a JSON body + CORS headers on unexpected errors (e.g. transient
+    # DB network drops) so the frontend shows a retryable message instead
+    # of an opaque "Failed to fetch".
+    logger.exception("Unhandled error on %s: %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": "Service temporarily unavailable (database connection dropped). Please retry.",
+            "code": "service_unavailable",
+        },
+    )
+
+
 @app.get("/", tags=["health"])
 async def root():
     return {
