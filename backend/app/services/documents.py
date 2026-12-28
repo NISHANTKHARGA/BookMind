@@ -149,7 +149,15 @@ def split_into_chapters(pages: list[tuple[str, str]]) -> list[tuple[str, str]]:
     if len(chapters) < 2:
         chapters = _split_by_size(combined, pages)
 
-    return chapters or [("Full text", combined)]
+    # Strip internal page markers (@@Page 1@@) so they never reach the
+    # reader, chunks, or citation snippets.
+    cleaned_chapters = [
+        (title, re.sub(r"@@[^@]*@@", "", body).strip()) for title, body in chapters
+    ]
+    cleaned_chapters = [(t, b) for t, b in cleaned_chapters if len(b) >= 40]
+    if cleaned_chapters:
+        return cleaned_chapters
+    return [("Full text", re.sub(r"@@[^@]*@@", "", combined).strip())]
 
 
 def _split_by_size(
