@@ -1,6 +1,8 @@
+const _env = (import.meta as unknown as { env?: Record<string, string | boolean> }).env;
+// Production builds talk to the same origin (frontend + API on one Vercel
+// deployment); local dev talks to the FastAPI server on :8000.
 const API_BASE: string =
-  (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_URL ||
-  "http://localhost:8000";
+  (_env?.VITE_API_URL as string) || (_env?.PROD ? "" : "http://localhost:8000");
 
 const TOKEN_KEY = "bookmind_token";
 

@@ -1,5 +1,6 @@
 """Application configuration loaded from environment variables."""
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import List
@@ -44,9 +45,10 @@ class Settings(BaseSettings):
     # When true (and no API key), AI routes return clearly-labelled mock output.
     allow_mock_ai: bool = True
 
-    # Uploads
-    upload_dir: str = "uploads"
-    audio_dir: str = "audio"
+    # Uploads (on Vercel the FS is read-only except /tmp - set UPLOAD_DIR /
+    # AUDIO_DIR env vars to /tmp/... there)
+    upload_dir: str = Field(default_factory=lambda: os.environ.get("UPLOAD_DIR", "uploads"))
+    audio_dir: str = Field(default_factory=lambda: os.environ.get("AUDIO_DIR", "audio"))
     max_upload_mb: int = 50
     allowed_extensions: set = {"pdf", "epub"}
 

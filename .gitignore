@@ -24,3 +24,5 @@ backend/audio/
 Thumbs.db
 .vscode/
 .idea/
+
+.vercel

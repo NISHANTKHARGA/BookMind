@@ -119,11 +119,17 @@ async def upload_book(
 
     logger.info("User %s uploaded %s (%s bytes)", user.id, filename, len(raw))
 
-    # Background processing - the API returns immediately with status=pending.
+    # Background processing locally; synchronous on serverless (Vercel freezes
+    # the function after the response, which would kill background tasks).
     import asyncio
+    import os
 
-    asyncio.create_task(process_book(book.id))
-    asyncio.create_task(enrich_metadata_with_ai(book.id))
+    if os.getenv("BOOKMIND_SYNC_PROCESSING"):
+        await process_book(book.id)
+        await db.refresh(book)
+    else:
+        asyncio.create_task(process_book(book.id))
+        asyncio.create_task(enrich_metadata_with_ai(book.id))
 
     return _to_detail(book, None, 0)
 
