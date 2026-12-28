@@ -117,6 +117,22 @@ export default function ReaderPage() {
     void loadNotes();
   }, [loadNotes]);
 
+  // The chapters list endpoint has no body text — fetch the full chapter
+  // whenever the selected chapter changes to one without content.
+  useEffect(() => {
+    if (!bookId || !chapter?.id || chapter.content !== undefined) return;
+    let alive = true;
+    api
+      .get<Chapter>(`/api/books/${bookId}/chapters/${chapter.id}`)
+      .then((full) => {
+        if (alive) setChapter(full);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [bookId, chapter?.id, chapter?.content]);
+
   const gotoChapter = useCallback(
     async (c: Chapter) => {
       setChapter(c);
