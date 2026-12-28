@@ -6,6 +6,7 @@ requests never re-spend credits.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +33,7 @@ from app.schemas.audio import (
     PodcastGenerateRequest,
     VoiceAskResponse,
 )
+from app.services import storage as storage_svc
 from app.services.ai import get_provider
 from app.services.ai.base import AIError
 from app.services.rag import RagService
@@ -102,6 +104,7 @@ async def _synthesise_segment(
     language_code: str,
     speaker: str,
     pace: float = 1.0,
+    prefetched=None,
 ) -> AudioFile:
     """Return a cached or newly generated audio row for one text segment."""
     text_hash = _sha(text)
@@ -138,23 +141,36 @@ async def _synthesise_segment(
 
     provider = get_provider()
     try:
-        result = await provider.text_to_speech(
-            text,
-            language_code=language_code,
-            speaker=speaker,
-            pace=pace,
-        )
+        result = prefetched
+        if result is None:
+            result = await provider.text_to_speech(
+                text,
+                language_code=language_code,
+                speaker=speaker,
+                pace=pace,
+            )
     except AIError as exc:
         row.status = "failed"
         await db.commit()
         raise AIUnavailableError(f"Text-to-speech failed: {exc}") from exc
 
-    dest_dir = Path(settings.audio_dir) / str(user_id)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / f"{text_hash[:16]}.{result.extension}"
-    dest.write_bytes(result.audio_bytes)
-
-    row.file_path = str(dest)
+    stored_path: Optional[str] = None
+    if storage_svc.configured():
+        try:
+            _ct = "audio/mpeg" if result.extension == "mp3" else "audio/wav"
+            stored_path = await storage_svc.upload_bytes(
+                "audio-files", f"{user_id}/{text_hash}.{result.extension}", result.audio_bytes, _ct
+            )
+        except Exception as exc:
+            logger.warning("Audio storage upload failed, using local disk: %s", exc)
+    if stored_path:
+        row.file_path = stored_path
+    else:
+        dest_dir = Path(settings.audio_dir) / str(user_id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / f"{text_hash[:16]}.{result.extension}"
+        dest.write_bytes(result.audio_bytes)
+        row.file_path = str(dest)
     row.status = "ready"
     row.is_mock = result.is_mock
     if result.is_mock:
@@ -194,7 +210,9 @@ async def generate_audio(
                 )
             )
         ).scalar_one_or_none()
-        if existing is not None and Path(existing.file_path).exists():
+        if existing is not None and (
+            storage_svc.is_sb_path(existing.file_path) or Path(existing.file_path).exists()
+        ):
             return _to_out(existing)
         try:
             summarised = await provider.chat(
@@ -235,8 +253,56 @@ async def generate_audio(
     segments = _split_for_tts(chapter.content)
     if not segments:
         raise ValidationAppError("This chapter has no readable text")
+
+    # Fetch TTS for cache misses in parallel (4 at a time) so long chapters
+    # fit serverless time limits; DB writes stay sequential below.
+    hashes = [_sha(s) for s in segments]
+    cached_rows: dict[str, AudioFile] = {}
+    existing_rows = (
+        (
+            await db.execute(
+                select(AudioFile).where(
+                    AudioFile.text_hash.in_(hashes),
+                    AudioFile.language_code == payload.language_code,
+                    AudioFile.speaker == payload.speaker,
+                    AudioFile.status == "ready",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    cached_rows = {r.text_hash: r for r in existing_rows}
+    miss_indices = [i for i, h in enumerate(hashes) if h not in cached_rows]
+
+    semaphore = asyncio.Semaphore(4)
+
+    async def _fetch(segment: str):
+        async with semaphore:
+            try:
+                return await provider.text_to_speech(
+                    segment,
+                    language_code=payload.language_code,
+                    speaker=payload.speaker,
+                    pace=payload.pace,
+                )
+            except AIError as exc:
+                return exc
+
+    fetched = (
+        await asyncio.gather(*[_fetch(segments[i]) for i in miss_indices])
+        if miss_indices
+        else []
+    )
+    prefetched_by_idx = {
+        i: res for i, res in zip(miss_indices, fetched) if not isinstance(res, Exception)
+    }
+
     rows = []
     for idx, segment in enumerate(segments):
+        if hashes[idx] in cached_rows:
+            rows.append(cached_rows[hashes[idx]])
+            continue
         row = await _synthesise_segment(
             db,
             user_id=user.id,
@@ -248,6 +314,7 @@ async def generate_audio(
             language_code=payload.language_code,
             speaker=payload.speaker,
             pace=payload.pace,
+            prefetched=prefetched_by_idx.get(idx),
         )
         rows.append(row)
     await db.commit()
@@ -352,6 +419,14 @@ async def stream_audio(
     row = await db.get(AudioFile, audio_id)
     if row is None or row.status != "ready":
         raise NotFoundError("Audio not found")
+    if storage_svc.is_sb_path(row.file_path):
+        bucket, key = storage_svc.parse_sb_path(row.file_path)
+        try:
+            data = await storage_svc.download_bytes(bucket, key)
+        except Exception as exc:
+            raise NotFoundError(f"Audio file is missing: {exc}") from exc
+        media = "audio/mpeg" if key.lower().endswith(".mp3") else "audio/wav"
+        return Response(content=data, media_type=media)
     path = Path(row.file_path)
     if not path.exists():
         raise NotFoundError("Audio file is missing")

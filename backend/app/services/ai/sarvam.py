@@ -99,9 +99,30 @@ class SarvamProvider(AIProvider):
                 self._error_detail(response), status_code=response.status_code
             )
 
-        data = response.json()
-        choice = (data.get("choices") or [{}])[0]
-        content = (choice.get("message") or {}).get("content") or ""
+        def _content(resp: httpx.Response) -> tuple[str, dict]:
+            try:
+                parsed = resp.json()
+            except ValueError:
+                return "", {}
+            choice = ((parsed.get("choices") or [{}])[0] if isinstance(parsed, dict) else {})
+            return ((choice.get("message") or {}).get("content") or ""), parsed
+
+        content, data = _content(response)
+        if not content:
+            # Reasoning tokens can exhaust a tight max_tokens budget and
+            # yield an empty content field. Retry once, larger budget and
+            # without the reasoning toggle.
+            retry_payload = dict(payload)
+            retry_payload.pop("reasoning_effort", None)
+            retry_payload["max_tokens"] = (max_tokens or 1500) + 1500
+            try:
+                retry_resp = await self._http.post(
+                    "/v2/chat/completions", json=retry_payload
+                )
+                if retry_resp.status_code < 400:
+                    content, data = _content(retry_resp)
+            except httpx.HTTPError:
+                pass
         if not content:
             raise AIError("Sarvam returned an empty completion")
         return ChatResult(

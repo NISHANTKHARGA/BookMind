@@ -48,6 +48,7 @@ export function LibraryPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadMsg, setUploadMsg] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
@@ -66,9 +67,26 @@ export function LibraryPage() {
   }, [load]);
 
   useEffect(() => {
-    const anyBusy = books.some((b) => b.status === "pending" || b.status === "processing");
+    const anyBusy = books.some(
+      (b) => b.status === "pending" || b.status === "processing" || b.status === "uploading"
+    );
     if (!anyBusy) return;
-    const t = setInterval(() => void load(), 4000);
+    const t = setInterval(() => {
+      void (async () => {
+        // Drive one processing slice per tick (serverless deployments);
+        // locally this is a no-op while the background task is alive.
+        for (const b of books) {
+          if (b.status === "pending" || b.status === "processing") {
+            try {
+              await api.post(`/api/books/${b.id}/process-next`);
+            } catch {
+              /* retry next tick */
+            }
+          }
+        }
+        await load();
+      })();
+    }, 4000);
     return () => clearInterval(t);
   }, [books, load]);
 
@@ -76,12 +94,38 @@ export function LibraryPage() {
     if (!file) return;
     setUploading(true);
     setError(null);
+    setUploadMsg(null);
     try {
-      const form = new FormData();
-      form.append("file", file);
-      await upload<Book>("/api/books", form);
+      const SLICE = 3_500_000;
+      if (file.size <= 4_000_000) {
+        const form = new FormData();
+        form.append("file", file);
+        await upload<Book>("/api/books", form);
+      } else {
+        // Chunked upload: each part stays under the platform body limit,
+        // the server assembles them into storage and processing begins.
+        const ext = file.name.split(".").pop()?.toLowerCase() || "pdf";
+        const totalChunks = Math.ceil(file.size / SLICE);
+        const init = await api.post<{ book_id: number }>("/api/books/uploads/init", {
+          file_name: file.name,
+          total_size: file.size,
+          total_chunks: totalChunks,
+          category: null,
+        });
+        for (let i = 0; i < totalChunks; i++) {
+          setUploadMsg(`Uploading part ${i + 1} of ${totalChunks}…`);
+          const part = file.slice(i * SLICE, (i + 1) * SLICE);
+          const form = new FormData();
+          form.append("file", part, `part-${i}`);
+          await upload(`/api/books/uploads/${init.book_id}/parts/${i}`, form);
+        }
+        setUploadMsg("Assembling file and starting processing…");
+        await api.post(`/api/books/uploads/${init.book_id}/finalize`, {});
+      }
+      setUploadMsg(null);
       await load();
     } catch (err) {
+      setUploadMsg(null);
       setError(errMessage(err));
     } finally {
       setUploading(false);
@@ -126,6 +170,7 @@ export function LibraryPage() {
       </PageHeader>
 
       {error ? <div className="mb-4"><ErrorBox message={error} /></div> : null}
+      {uploadMsg ? <div className="mb-4 rounded-xl bg-parchment px-4 py-2.5 text-sm text-ink">{uploadMsg}</div> : null}
       {visible.length === 0 ? (
         <EmptyState title="No books found" body="Upload a PDF or EPUB to get started, or clear your search filters." />
       ) : (
@@ -199,6 +244,22 @@ export function BookDetailPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // While processing, drive serverless slices via process-next and refresh.
+  useEffect(() => {
+    if (!book || (book.status !== "pending" && book.status !== "processing")) return;
+    const t = setInterval(() => {
+      void (async () => {
+        try {
+          await api.post(`/api/books/${book.id}/process-next`);
+        } catch {
+          /* retry next tick */
+        }
+        await load();
+      })();
+    }, 4000);
+    return () => clearInterval(t);
+  }, [book, load]);
 
   async function reprocess() {
     if (!book) return;

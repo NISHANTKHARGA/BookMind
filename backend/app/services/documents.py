@@ -14,7 +14,7 @@ import logging
 import re
 from typing import Any, Optional
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import SessionLocal
@@ -204,6 +204,171 @@ def chunk_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) 
 
 
 # ------------------------------------------------------------------- pipeline
+async def _extract_and_chunk(db: AsyncSession, book: Book) -> int:
+    """Extract text, detect chapters, store chapters + chunks.
+
+    Returns the chapter count. Embedding is a separate stage so serverless
+    deployments can slice it across requests.
+    """
+    await _set_stage(db, book, "reading_file", "Reading the uploaded file")
+    data, meta = await asyncio.to_thread(_read_file, book)
+
+    await _set_stage(db, book, "detecting_chapters", "Finding chapters")
+    chapters = await asyncio.to_thread(split_into_chapters, data)
+
+    if not chapters:
+        raise ValueError("No readable text found in this file")
+
+    title = meta.get("title")
+    author = meta.get("author")
+    updates: dict[str, Any] = {}
+    if title and (not book.title or book.title == book.file_name):
+        updates["title"] = title[:500]
+    if author and not book.author:
+        updates["author"] = author[:300]
+    if meta.get("language"):
+        updates["language"] = str(meta["language"])[:10]
+    if meta.get("page_count"):
+        updates["page_count"] = int(meta["page_count"])
+    if updates:
+        await db.execute(update(Book).where(Book.id == book.id).values(**updates))
+        await db.commit()
+        await db.refresh(book)
+
+    await _set_stage(db, book, "creating_chapters", "Building the table of contents")
+    for old in (
+        await db.execute(select(BookChapter).where(BookChapter.book_id == book.id))
+    ).scalars():
+        await db.delete(old)
+    await db.commit()
+
+    chapter_objs: list[BookChapter] = []
+    for position, (ch_title, ch_body) in enumerate(chapters, start=1):
+        obj = BookChapter(
+            book_id=book.id,
+            position=position,
+            title=ch_title[:500],
+            content=ch_body,
+            char_count=len(ch_body),
+        )
+        db.add(obj)
+        chapter_objs.append(obj)
+    await db.commit()
+    for obj in chapter_objs:
+        await db.refresh(obj)
+
+    await _set_stage(db, book, "chunking", "Splitting content for search")
+    chunk_rows: list[dict[str, Any]] = []
+    for obj in chapter_objs:
+        for idx, piece in enumerate(chunk_text(obj.content)):
+            chunk_rows.append(
+                {
+                    "book_id": book.id,
+                    "chapter_id": obj.id,
+                    "chunk_index": idx,
+                    "content": piece,
+                    "page_number": obj.page_start,
+                }
+            )
+    db.add_all([DocumentChunk(**row) for row in chunk_rows])
+    await db.commit()
+    return len(chapter_objs)
+
+
+async def _embed_slice(db: AsyncSession, book: Book, limit: int = 250) -> tuple[int, int]:
+    """Embed up to ``limit`` not-yet-embedded chunks. Returns (done_now, remaining).
+
+    Marks the book ready when nothing remains — or when embedding stores
+    nothing (pgvector unavailable), so books never get stuck processing:
+    keyword search still grounds answers in that case.
+    """
+    rows = (
+        await db.execute(
+            text(
+                "SELECT id, content FROM document_chunks "
+                "WHERE book_id = :bid AND embedding IS NULL ORDER BY id LIMIT :lim"
+            ),
+            {"bid": book.id, "lim": limit},
+        )
+    ).fetchall()
+    chunks = [{"id": r[0], "content": r[1]} for r in rows]
+
+    embedded = 0
+    if chunks:
+        embedded = await embed_chunks(db, book_id=book.id, chunks=chunks)
+
+    remaining = (
+        await db.execute(
+            text(
+                "SELECT count(*) FROM document_chunks "
+                "WHERE book_id = :bid AND embedding IS NULL"
+            ),
+            {"bid": book.id},
+        )
+    ).scalar_one()
+
+    if remaining == 0 or (chunks and embedded == 0):
+        if chunks and embedded == 0:
+            logger.warning(
+                "Book %s: embedding stored 0 chunks; marking ready (keyword search active)",
+                book.id,
+            )
+        await db.execute(
+            update(Book)
+            .where(Book.id == book.id)
+            .values(status="ready", processing_stage="ready", error_message=None)
+        )
+        await db.commit()
+        return embedded, 0
+
+    total = (
+        await db.execute(
+            select(func.count(DocumentChunk.id)).where(
+                DocumentChunk.book_id == book.id
+            )
+        )
+    ).scalar_one()
+    await _set_stage(
+        db, book, "embedding", f"Indexing for AI search ({total - remaining}/{total})"
+    )
+    return embedded, int(remaining)
+
+
+async def process_book_slice(book_id: int) -> str:
+    """Run one bounded slice of the pipeline (serverless-friendly).
+
+    Extracts on first call, then embeds up to 250 chunks per call.
+    Returns the book's resulting status.
+    """
+    async with SessionLocal() as db:
+        book = await db.get(Book, book_id)
+        if book is None:
+            return "missing"
+        try:
+            chapter_count = (
+                await db.execute(
+                    select(func.count(BookChapter.id)).where(
+                        BookChapter.book_id == book.id
+                    )
+                )
+            ).scalar_one()
+            if not chapter_count:
+                await _extract_and_chunk(db, book)
+            await _embed_slice(db, book)
+            await db.refresh(book)
+            return book.status
+        except Exception as exc:
+            logger.exception("Book %s slice processing failed", book_id)
+            await db.rollback()
+            book = await db.get(Book, book_id)
+            if book is not None:
+                book.status = "failed"
+                book.processing_stage = "failed"
+                book.error_message = str(exc)[:1000]
+                await db.commit()
+            return "failed"
+
+
 async def process_book(book_id: int) -> None:
     """Full extraction -> chaptering -> chunking -> embedding pipeline."""
     async with SessionLocal() as db:
@@ -284,13 +449,12 @@ async def process_book(book_id: int) -> None:
                 row["id"] = cid
 
             await _set_stage(db, book, "embedding", "Indexing for AI search")
-            await embed_chunks(db, book_id=book.id, chunks=chunk_rows)
+            while True:
+                _embedded, remaining = await _embed_slice(db, book, limit=250)
+                if remaining == 0:
+                    break
 
             book = await db.get(Book, book_id)
-            book.status = "ready"
-            book.processing_stage = "ready"
-            book.error_message = None
-            await db.commit()
             logger.info("Book %s ready (%s chapters)", book.id, len(chapter_objs))
 
         except Exception as exc:
@@ -307,9 +471,16 @@ async def process_book(book_id: int) -> None:
 def _read_file(book: Book) -> tuple[list[tuple[str, str]], dict]:
     from pathlib import Path
 
-    path = Path(book.file_path)
-    raw = path.read_bytes()
-    if (book.file_type or "").lower() == "epub" or path.suffix.lower() == ".epub":
+    from app.services import storage as storage_svc
+
+    if storage_svc.is_sb_path(book.file_path):
+        raw = storage_svc.download_bytes_sync(book.file_path)
+        is_epub = (book.file_type or "").lower() == "epub"
+    else:
+        path = Path(book.file_path)
+        raw = path.read_bytes()
+        is_epub = (book.file_type or "").lower() == "epub" or path.suffix.lower() == ".epub"
+    if is_epub:
         return extract_epub(raw)
     return extract_pdf(raw)
 

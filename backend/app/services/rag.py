@@ -13,6 +13,7 @@ silently returning nothing.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -266,7 +267,7 @@ class RagService:
         )
 
         try:
-            result = await self.provider.chat(messages, temperature=0.2, max_tokens=900)
+            result = await self.provider.chat(messages, temperature=0.2, max_tokens=2000)
         except AIError as exc:
             raise AIError(f"Could not reach the AI model: {exc}") from exc
 
@@ -329,22 +330,34 @@ class RagService:
 async def embed_chunks(
     session: AsyncSession, *, book_id: int, chunks: list[dict[str, Any]]
 ) -> int:
-    """Embed document chunks and store them in pgvector. Returns count stored."""
+    """Embed document chunks and store them in pgvector. Returns count stored.
+
+    Embedding API calls run 4-at-a-time (batches of 50) so long books fit
+    serverless time limits; DB writes stay sequential on one session.
+    """
     if not chunks:
         return 0
     provider = get_provider()
+    batch_size = 50
+    batches = [chunks[i : i + batch_size] for i in range(0, len(chunks), batch_size)]
+    semaphore = asyncio.Semaphore(4)
+
+    async def _embed(batch: list[dict[str, Any]]):
+        async with semaphore:
+            try:
+                return await provider.embed(
+                    [c["content"] for c in batch], prefix="doc", title=str(book_id)
+                )
+            except AIError as exc:
+                logger.warning("Chunk embedding batch failed: %s", exc)
+                return None
+
+    results = await asyncio.gather(*[_embed(b) for b in batches])
+
     stored = 0
-    batch_size = 20
-
-    for start in range(0, len(chunks), batch_size):
-        batch = chunks[start : start + batch_size]
-        texts = [c["content"] for c in batch]
-        try:
-            result = await provider.embed(texts, prefix="doc", title=str(book_id))
-        except AIError as exc:
-            logger.warning("Chunk embedding failed: %s", exc)
-            break
-
+    for batch, result in zip(batches, results):
+        if result is None:
+            continue
         for chunk, vector in zip(batch, result.vectors):
             vec_literal = "[" + ",".join(f"{v:.6f}" for v in vector) + "]"
             try:

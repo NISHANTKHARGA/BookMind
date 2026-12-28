@@ -12,7 +12,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.exceptions import NotFoundError, TooLargeError, UnsupportedTypeError
+from app.core.exceptions import (
+    NotFoundError,
+    TooLargeError,
+    UnsupportedTypeError,
+    ValidationAppError,
+)
 from app.core.security import get_current_user
 from app.database import get_db
 from app.models.book import Bookmark, Book, BookChapter, Highlight, Note
@@ -27,7 +32,12 @@ from app.schemas.book import (
     HighlightIn,
     NoteIn,
 )
-from app.services.documents import enrich_metadata_with_ai, process_book
+from app.services import storage as storage_svc
+from app.services.documents import (
+    enrich_metadata_with_ai,
+    process_book,
+    process_book_slice,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/books", tags=["books"])
@@ -95,18 +105,32 @@ async def upload_book(
         raise HTTPException(status_code=400, detail="The uploaded file is empty")
 
     # Store under a random name so user-supplied names can't traverse paths.
-    dest_dir = Path(settings.upload_dir) / str(user.id)
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    # Prefer Supabase Storage (survives serverless instances); local fallback.
     stored_name = f"{uuid.uuid4().hex}.{ext}"
-    dest = dest_dir / stored_name
-    dest.write_bytes(raw)
+    file_path_value: str
+    _content_type = "application/pdf" if ext == "pdf" else "application/epub+zip"
+    _stored = False
+    if storage_svc.configured():
+        try:
+            file_path_value = await storage_svc.upload_bytes(
+                "book-uploads", f"{user.id}/{stored_name}", raw, _content_type
+            )
+            _stored = True
+        except Exception as exc:
+            logger.warning("Storage upload failed, falling back to local disk: %s", exc)
+    if not _stored:
+        dest_dir = Path(settings.upload_dir) / str(user.id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / stored_name
+        dest.write_bytes(raw)
+        file_path_value = str(dest)
 
     title = Path(filename).stem[:500] or "Untitled"
     book = Book(
         user_id=user.id,
         title=title,
         file_name=filename[:500],
-        file_path=str(dest),
+        file_path=file_path_value,
         file_type=ext,
         file_size=len(raw),
         category=category,
@@ -125,13 +149,181 @@ async def upload_book(
     import os
 
     if os.getenv("BOOKMIND_SYNC_PROCESSING"):
-        await process_book(book.id)
+        # One bounded slice now (extract + first embedding batch); the
+        # frontend polling loop drives remaining slices via process-next.
+        await process_book_slice(book.id)
         await db.refresh(book)
     else:
         asyncio.create_task(process_book(book.id))
         asyncio.create_task(enrich_metadata_with_ai(book.id))
 
     return _to_detail(book, None, 0)
+
+
+# --------------------------------------------------------- chunked uploads
+# Files larger than the platform body limit (~4.5 MB on Vercel) arrive in
+# parts, then are assembled into Supabase Storage for processing.
+_UPLOAD_BUCKET = "book-uploads"
+_MAX_PART_BYTES = 4_400_000
+
+
+def _part_key(user_id: int, book_id: int, index: int) -> str:
+    return f"chunks/{user_id}/{book_id}/part-{index:04d}"
+
+
+@router.post("/uploads/init", status_code=status.HTTP_201_CREATED)
+async def init_chunked_upload(
+    payload: dict,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    filename = str(payload.get("file_name") or "upload")
+    ext = Path(filename).suffix.lower().lstrip(".")
+    if ext not in settings.allowed_extensions:
+        raise UnsupportedTypeError(
+            f"Unsupported file type '.{ext}'. BookMind accepts PDF and EPUB."
+        )
+    total_chunks = int(payload.get("total_chunks") or 0)
+    if total_chunks < 1 or total_chunks > 1000:
+        raise ValidationAppError("total_chunks must be between 1 and 1000")
+    book = Book(
+        user_id=user.id,
+        title=Path(filename).stem[:500] or "Untitled",
+        file_name=filename[:500],
+        file_path="",
+        file_type=ext,
+        file_size=int(payload.get("total_size") or 0),
+        category=payload.get("category"),
+        status="uploading",
+        processing_stage="uploading:Receiving parts",
+        metadata_json={"expected_parts": total_chunks},
+    )
+    db.add(book)
+    await db.commit()
+    await db.refresh(book)
+    return {"book_id": book.id, "status": book.status}
+
+
+@router.post("/uploads/{book_id}/parts/{index}")
+async def upload_part(
+    book_id: int,
+    index: int,
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    book = await _get_owned_book(book_id, user, db)
+    if book.status != "uploading":
+        raise ValidationAppError("Upload session is not active")
+    raw = await file.read()
+    if len(raw) > _MAX_PART_BYTES:
+        raise TooLargeError("Upload part too large; keep parts under 4 MB")
+    if storage_svc.configured():
+        await storage_svc.upload_bytes(
+            _UPLOAD_BUCKET, _part_key(user.id, book.id, index), raw, "application/octet-stream"
+        )
+    else:
+        parts_dir = Path(settings.upload_dir) / "parts" / str(book.id)
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        (parts_dir / f"part-{index:04d}").write_bytes(raw)
+    return {"index": index, "size": len(raw)}
+
+
+@router.post("/uploads/{book_id}/finalize", response_model=BookDetail)
+async def finalize_chunked_upload(
+    book_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    book = await _get_owned_book(book_id, user, db)
+    if book.status != "uploading":
+        raise ValidationAppError("Upload session is not active")
+    expected = int((book.metadata_json or {}).get("expected_parts") or 0)
+    if expected < 1:
+        raise ValidationAppError("Upload has no parts to assemble")
+    ext = book.file_type or "pdf"
+    content_type = "application/pdf" if ext == "pdf" else "application/epub+zip"
+    total_size = 0
+
+    if storage_svc.configured():
+        assembled_dir = Path(settings.upload_dir) / "assembled"
+        assembled_dir.mkdir(parents=True, exist_ok=True)
+        assembled = assembled_dir / f"{book.id}.{ext}"
+        with assembled.open("wb") as out:
+            for i in range(expected):
+                part = await storage_svc.download_bytes(
+                    _UPLOAD_BUCKET, _part_key(user.id, book.id, i)
+                )
+                out.write(part)
+                total_size += len(part)
+        data = assembled.read_bytes()
+        file_path_value = await storage_svc.upload_bytes(
+            _UPLOAD_BUCKET, f"{user.id}/{uuid.uuid4().hex}.{ext}", data, content_type
+        )
+        assembled.unlink(missing_ok=True)
+        for i in range(expected):
+            await storage_svc.delete_object(_UPLOAD_BUCKET, _part_key(user.id, book.id, i))
+    else:
+        parts_dir = Path(settings.upload_dir) / "parts" / str(book.id)
+        dest_dir = Path(settings.upload_dir) / str(user.id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / f"{uuid.uuid4().hex}.{ext}"
+        with dest.open("wb") as out:
+            for i in range(expected):
+                part_path = parts_dir / f"part-{i:04d}"
+                if not part_path.exists():
+                    raise ValidationAppError(f"Missing upload part {i}")
+                data = part_path.read_bytes()
+                out.write(data)
+                total_size += len(data)
+        file_path_value = str(dest)
+
+    book.file_path = file_path_value
+    book.file_size = total_size or book.file_size
+    book.status = "pending"
+    book.processing_stage = "pending:Waiting to start"
+    db.add(book)
+    await db.commit()
+    await db.refresh(book)
+
+    import asyncio
+    import os
+
+    if os.getenv("BOOKMIND_SYNC_PROCESSING"):
+        await process_book_slice(book.id)
+        await db.refresh(book)
+    else:
+        asyncio.create_task(process_book(book.id))
+        asyncio.create_task(enrich_metadata_with_ai(book.id))
+
+    return _to_detail(book, None, 0)
+
+
+@router.post("/{book_id}/process-next", response_model=BookOut)
+async def process_next(
+    book_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Run one bounded processing slice (used by the frontend polling loop
+    on serverless deployments where background tasks cannot survive)."""
+    book = await _get_owned_book(book_id, user, db)
+    if book.status in ("pending", "processing"):
+        import os
+        from datetime import datetime, timedelta, timezone
+
+        updated = book.updated_at
+        if updated is not None and updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        stale = updated is not None and (
+            datetime.now(timezone.utc) - updated
+        ) > timedelta(minutes=5)
+        # Serverless: always slice. Locally the background task owns the job
+        # unless it appears stuck (>5 min without an update).
+        if os.getenv("BOOKMIND_SYNC_PROCESSING") or stale:
+            await process_book_slice(book.id)
+            await db.refresh(book)
+    return book
 
 
 # --------------------------------------------------------------------- list
