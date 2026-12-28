@@ -278,7 +278,50 @@ class RagService:
             source = "additional"
 
         citations = self._map_citations(raw, passages)
-        if not citations:
+        if passages and not citations and source == "book":
+            # The model answered from context but skipped [n] markers.
+            # Retry once with an explicit reminder, then fall back to the
+            # retrieved passages as sources rather than showing none.
+            try:
+                retry = await self.provider.chat(
+                    messages
+                    + [
+                        {"role": "assistant", "content": raw},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Rewrite that answer keeping it the same, but end "
+                                "every factual sentence with its passage citation "
+                                "like [1] or [2]. Citations only — no other changes."
+                            ),
+                        },
+                    ],
+                    temperature=0.2,
+                    max_tokens=2000,
+                )
+                retry_raw = retry.content.strip()
+                if ANSWER_SPLIT in retry_raw:
+                    retry_raw = ANSWER_SPLIT.join(
+                        retry_raw.split(ANSWER_SPLIT)[:1]
+                    ).strip()
+                retry_citations = self._map_citations(retry_raw, passages)
+                if retry_citations:
+                    raw = retry_raw
+                    citations = retry_citations
+                    result = retry
+            except AIError:
+                pass
+            if not citations:
+                citations = [
+                    {
+                        "chapter_id": p.chapter_id,
+                        "chapter_title": p.chapter_title,
+                        "page": p.page,
+                        "snippet": p.content[:240].strip(),
+                    }
+                    for p in passages[:3]
+                ]
+        elif not citations:
             source = "additional" if source == "book" else source
 
         # Strip citation markers from the displayed prose
