@@ -150,6 +150,31 @@ def _mock_flashcards(text: str, count: int) -> list[dict]:
 
 
 # ----------------------------------------------------------------------- quizzes
+def _is_real_question(q: dict) -> bool:
+    """Reject template/placeholder questions echoed from prompt examples."""
+    text = str(q.get("question") or "").strip()
+    if len(text) < 15 or text in {"...", "…"}:
+        return False
+    options = [str(o).strip() for o in (q.get("options") or [])]
+    if len(options) < 2 or any(o in {"...", "…"} or len(o) < 3 for o in options):
+        return False
+    correct = str(q.get("correct_answer") or "").strip()
+    if not correct or correct in {"...", "…"} or "exact text" in correct.lower():
+        return False
+    return True
+
+
+def _is_real_card(c: dict) -> bool:
+    q = str(c.get("question") or "").strip()
+    a = str(c.get("answer") or "").strip()
+    return (
+        len(q) >= 15
+        and len(a) >= 15
+        and q not in {"...", "…"}
+        and a not in {"...", "…"}
+    )
+
+
 @router.post("/api/quizzes/generate", response_model=QuizOut, status_code=status.HTTP_201_CREATED)
 async def generate_quiz(
     payload: QuizGenerateRequest,
@@ -178,32 +203,53 @@ async def generate_quiz(
     provider = get_provider()
     prompt = (
         f"Create exactly {payload.question_count} {payload.difficulty} multiple-choice "
-        "questions ONLY from the passage below. Return JSON only:\n"
-        '{"questions": [{"question": "...", "options": ["...", "...", "...", "..."], '
-        '"correct_answer": "exact text of the correct option", '
-        '"explanation": "one sentence", "concept": "main concept tested"}]}\n\n'
+        "questions ONLY from the passage below. Each question needs 4 plausible "
+        "options, the correct option copied word-for-word from the options, a "
+        "one-sentence explanation, and the main concept tested. Required format, "
+        "with a concrete example (do NOT copy its content):\n"
+        '{"questions": [{"question": "What do plants absorb from sunlight to make food?", '
+        '"options": ["Carbon dioxide from the air", "Oxygen from the soil", "Nitrogen from rainwater", "Helium from the atmosphere"], '
+        '"correct_answer": "Carbon dioxide from the air", '
+        '"explanation": "Photosynthesis uses carbon dioxide taken in from the air.", '
+        '"concept": "Photosynthesis"}]}\n'
+        "Never use ellipsis or placeholder text. Return JSON only.\n\n"
         f"PASSAGE\n{text}"
     )
-    try:
-        result = await provider.chat(
-            [
-                {"role": "system", "content": "Return valid JSON only."},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.4,
-            max_tokens=3000,
-            response_format={"type": "json_object"},
+    questions: list[dict] = []
+    is_mock = False
+    last_exc: Exception | None = None
+    for _attempt in range(2):
+        try:
+            result = await provider.chat(
+                [
+                    {"role": "system", "content": "Return valid JSON only."},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.4,
+                max_tokens=3000,
+                response_format={"type": "json_object"},
+            )
+            data = _parse_json_obj(result.content)
+            is_mock = result.is_mock
+        except AIError as exc:
+            last_exc = exc
+            break
+        raw_questions = data.get("questions") if isinstance(data.get("questions"), list) else []
+        questions = [
+            q for q in raw_questions if isinstance(q, dict) and _is_real_question(q)
+        ]
+        if len(questions) >= payload.question_count:
+            break
+        prompt += (
+            "\nIMPORTANT: your previous reply was unusable or incomplete. "
+            f"Write {payload.question_count} real, detailed questions with full "
+            "answer options taken from the passage. No placeholders."
         )
-        data = _parse_json_obj(result.content)
-        is_mock = result.is_mock
-    except AIError as exc:
+    if last_exc is not None and not questions:
         quiz.status = "failed"
-        quiz.error_message = str(exc)[:1000]
+        quiz.error_message = str(last_exc)[:1000]
         await db.commit()
-        raise AIUnavailableError(f"Quiz generation failed: {exc}") from exc
-
-    raw_questions = data.get("questions") if isinstance(data.get("questions"), list) else []
-    questions = [q for q in raw_questions if isinstance(q, dict) and q.get("question")]
+        raise AIUnavailableError(f"Quiz generation failed: {last_exc}") from last_exc
     if not questions:
         questions = _mock_questions(text, payload.question_count)
         is_mock = True
@@ -248,9 +294,36 @@ async def _quiz_out(quiz: Quiz, db: AsyncSession) -> QuizOut:
         .scalars()
         .all()
     )
-    out = QuizOut.model_validate(quiz)
-    out.questions = [QuizQuestionOut.model_validate(r) for r in rows]
-    return out
+    # Build manually: model_validate would touch the lazy `questions`
+    # relationship in a sync context after commit expiry (MissingGreenlet).
+    return QuizOut(
+        id=quiz.id,
+        book_id=quiz.book_id,
+        chapter_id=quiz.chapter_id,
+        scope=quiz.scope,
+        difficulty=quiz.difficulty,
+        question_count=quiz.question_count,
+        status=quiz.status,
+        is_mock=quiz.is_mock,
+        error_message=quiz.error_message,
+        created_at=quiz.created_at,
+        questions=[QuizQuestionOut.model_validate(r) for r in rows],
+    )
+
+
+def _attempt_out(attempt: QuizAttempt, answers: list[QuizAnswerResult]) -> QuizAttemptOut:
+    # Manual construction: avoids lazy-loading `attempt.answers` in sync context.
+    return QuizAttemptOut(
+        id=attempt.id,
+        quiz_id=attempt.quiz_id,
+        score=attempt.score,
+        total_questions=attempt.total_questions,
+        accuracy=attempt.accuracy,
+        time_taken_seconds=attempt.time_taken_seconds,
+        weak_concepts=attempt.weak_concepts or [],
+        completed_at=attempt.completed_at,
+        answers=answers,
+    )
 
 
 async def _owned_quiz(quiz_id: int, user: User, db: AsyncSession) -> Quiz:
@@ -377,9 +450,7 @@ async def submit_quiz(
     await db.commit()
     await db.refresh(attempt)
 
-    out = QuizAttemptOut.model_validate(attempt)
-    out.answers = results
-    return out
+    return _attempt_out(attempt, results)
 
 
 @router.get("/api/quizzes/{quiz_id}/attempts", response_model=list[QuizAttemptOut])
@@ -413,17 +484,19 @@ async def list_attempts(
             )
             .all()
         )
-        item = QuizAttemptOut.model_validate(attempt)
-        item.answers = [
-            QuizAnswerResult(
-                question_id=ans.question_id,
-                user_answer=ans.user_answer,
-                correct_answer=q.correct_answer,
-                is_correct=ans.is_correct,
-                explanation=q.explanation,
-            )
-            for ans, q in rows
-        ]
+        item = _attempt_out(
+            attempt,
+            [
+                QuizAnswerResult(
+                    question_id=ans.question_id,
+                    user_answer=ans.user_answer,
+                    correct_answer=q.correct_answer,
+                    is_correct=ans.is_correct,
+                    explanation=q.explanation,
+                )
+                for ans, q in rows
+            ],
+        )
         out.append(item)
     return out
 
@@ -443,30 +516,41 @@ async def generate_flashcards(
     provider = get_provider()
     prompt = (
         f"Create exactly {payload.count} flashcards ONLY from the passage below. "
-        "Each card tests one key fact or concept. Return JSON only:\n"
-        '{"flashcards": [{"question": "...", "answer": "...", "concept": "..."}]}\n\n'
+        "Each card tests one key fact or concept. Required format, with a "
+        "concrete example (do NOT copy its content):\n"
+        '{"flashcards": [{"question": "What gas do plants absorb from the air for photosynthesis?", '
+        '"answer": "Carbon dioxide", "concept": "Photosynthesis"}]}\n'
+        "Never use ellipsis or placeholder text. Return JSON only.\n\n"
         f"PASSAGE\n{text}"
     )
-    try:
-        result = await provider.chat(
-            [
-                {"role": "system", "content": "Return valid JSON only."},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.4,
-            max_tokens=3000,
-            response_format={"type": "json_object"},
+    cards: list[dict] = []
+    last_exc: Exception | None = None
+    for _attempt in range(2):
+        try:
+            result = await provider.chat(
+                [
+                    {"role": "system", "content": "Return valid JSON only."},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.4,
+                max_tokens=3000,
+                response_format={"type": "json_object"},
+            )
+            data = _parse_json_obj(result.content)
+        except AIError as exc:
+            last_exc = exc
+            break
+        raw = data.get("flashcards") if isinstance(data.get("flashcards"), list) else []
+        cards = [c for c in raw if isinstance(c, dict) and _is_real_card(c)]
+        if len(cards) >= payload.count:
+            break
+        prompt += (
+            "\nIMPORTANT: your previous reply was unusable or incomplete. "
+            f"Write {payload.count} real flashcards with full questions and "
+            "answers from the passage. No placeholders."
         )
-        data = _parse_json_obj(result.content)
-    except AIError as exc:
-        raise AIUnavailableError(f"Flashcard generation failed: {exc}") from exc
-
-    raw = data.get("flashcards") if isinstance(data.get("flashcards"), list) else []
-    cards = [
-        c
-        for c in raw
-        if isinstance(c, dict) and c.get("question") and c.get("answer")
-    ]
+    if last_exc is not None and not cards:
+        raise AIUnavailableError(f"Flashcard generation failed: {last_exc}") from last_exc
     if not cards:
         cards = _mock_flashcards(text, payload.count)
 
