@@ -143,8 +143,11 @@ class RagService:
         params["top_k"] = top_k
 
         try:
-            result = await self.db.execute(text(sql), params)
-            rows = result.fetchall()
+            # SAVEPOINT: a failed vector query (e.g. embedding column not yet
+            # created) must not poison the caller's outer transaction.
+            async with self.db.begin_nested():
+                result = await self.db.execute(text(sql), params)
+                rows = result.fetchall()
         except Exception as exc:
             # pgvector extension missing -> degrade to keyword search
             logger.info("Vector search unavailable (%s); using keyword search", exc)
@@ -199,7 +202,8 @@ class RagService:
         stmt = stmt.order_by(rank.desc()).limit(top_k)
 
         try:
-            rows = (await self.db.execute(stmt)).fetchall()
+            async with self.db.begin_nested():
+                rows = (await self.db.execute(stmt)).fetchall()
         except Exception as exc:
             logger.warning("Keyword search failed: %s", exc)
             return []
