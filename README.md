@@ -18,10 +18,30 @@ into Indian languages — all powered by **Sarvam AI**.
 **▶ Live application: https://bookmind-six.vercel.app** — works on any device, no install needed.
 **📦 Source code: https://github.com/NISHANTKHARGA/BookMind**
 
+## Screenshots
+
+Real captures from the production deployment (https://bookmind-six.vercel.app), taken during end-to-end verification with a demo account:
+
+**Landing page**
+![BookMind landing page](docs/screenshots/landing.png)
+
+**Dashboard** — streaks, reading time and due reviews computed from real sessions
+![BookMind dashboard](docs/screenshots/dashboard.png)
+
+**Library** — uploaded PDFs with live processing status (chunked uploads for large files)
+![BookMind library](docs/screenshots/library.png)
+
+**Reader** — serif reading view with contents, bookmarks, notes, and selection actions (explain / simplify / translate / highlight)
+![BookMind reader](docs/screenshots/reader.png)
+
+**AI chat** — grounded Sarvam 105B answer with a real passage citation
+![BookMind AI chat with citation](docs/screenshots/chat.png)
+
 ---
 
 ## Contents
 
+- [Screenshots](#screenshots)
 - [Why BookMind](#why-bookmind)
 - [Live demo — judge's 5-minute checklist](#live-demo--judges-5-minute-checklist)
 - [Features by page](#features-by-page)
