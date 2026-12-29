@@ -22,6 +22,10 @@ into Indian languages — all powered by **Sarvam AI**.
 
 Real captures from the production deployment (https://bookmind-six.vercel.app), taken during end-to-end verification with a demo account:
 
+**🎬 [Watch the 2-minute demo video](docs/demo.mp4)** — landing tour, login, library, reader with AI passage actions, cited chat, quizzes, flashcards, Bulbul audiobook generation, and analytics, with voiceover.
+
+[![Watch the BookMind demo](docs/screenshots/landing.png)](docs/demo.mp4)
+
 **Landing page**
 ![BookMind landing page](docs/screenshots/landing.png)
 
