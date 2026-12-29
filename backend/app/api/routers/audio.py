@@ -43,6 +43,90 @@ router = APIRouter(prefix="/api/audio", tags=["audio"])
 
 TTS_CHUNK_LIMIT = 2400  # bulbul REST limit is 2,500 characters
 
+# Native Bulbul speaker per target language. Voices are language-specific:
+# an English voice synthesizing Bengali text sounds English, so mismatched
+# speakers are remapped to the language default (defense in depth — the UI
+# also only offers speakers matching the selected language).
+DEFAULT_SPEAKER_BY_LANG = {
+    "en-IN": "simran_en_customer",
+    "hi-IN": "kavya_hi_conversational",
+    "bn-IN": "roopa_bn_conversational",
+    "ta-IN": "meenakshi_ta_narration",
+    "te-IN": "kavitha_te_narration",
+    "mr-IN": "mrunal_mr_narration",
+    "gu-IN": "pooja_gu_conversational",
+    "kn-IN": "chaitra_kn_narration",
+    "ml-IN": "anagha_ml_companion",
+    "pa-IN": "harpreet_pa_narration",
+    "od-IN": "kavya_hi_conversational",
+}
+
+_SPEAKER_LANGS = {"en", "hi", "bn", "ta", "te", "mr", "gu", "kn", "ml", "pa", "od", "as"}
+
+
+def _speaker_lang(speaker: str) -> Optional[str]:
+    for tok in speaker.split("_"):
+        if tok in _SPEAKER_LANGS:
+            return tok
+    return None
+
+
+def _resolve_speaker(speaker: str, language_code: str) -> str:
+    want = language_code.split("-")[0].lower()
+    if _speaker_lang(speaker) == want:
+        return speaker
+    return DEFAULT_SPEAKER_BY_LANG.get(language_code, speaker)
+
+
+async def _localize_segments(segments: list[str], target_language_code: str) -> list[str]:
+    """Translate segments into the target language before TTS.
+
+    Bulbul synthesizes the text it is given — it does not translate. Without
+    this step, selecting Bengali would speak the English chapter text.
+    Runs 4 translations concurrently; each chunk stays under Mayura's
+    1,000-character limit.
+    """
+    if target_language_code.startswith("en"):
+        return segments
+    provider = get_provider()
+    semaphore = asyncio.Semaphore(4)
+
+    async def _one(text: str) -> str:
+        async with semaphore:
+            pieces: list[str] = []
+            cur = ""
+            for sent in re.split(r"(?<=[.!?।])\s+", text):
+                sent = sent.strip()
+                if not sent:
+                    continue
+                while len(sent) > 900:
+                    cut = sent.rfind(" ", 0, 900)
+                    cut = cut if cut > 0 else 900
+                    pieces.append(sent[:cut].strip())
+                    sent = sent[cut:].strip()
+                if cur and len(cur) + 1 + len(sent) > 900:
+                    pieces.append(cur.strip())
+                    cur = sent
+                else:
+                    cur = f"{cur} {sent}" if cur else sent
+            if cur.strip():
+                pieces.append(cur.strip())
+            outs = []
+            for piece in pieces:
+                r = await provider.translate(
+                    piece,
+                    source_language_code="auto",
+                    target_language_code=target_language_code,
+                )
+                outs.append(r.translated_text)
+            return " ".join(outs)
+
+    results = await asyncio.gather(*[_one(s) for s in segments], return_exceptions=True)
+    for r in results:
+        if isinstance(r, Exception):
+            raise r if isinstance(r, AIError) else AIError(str(r))
+    return list(results)
+
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -197,6 +281,7 @@ async def generate_audio(
 ):
     book = await _owned_book(payload.book_id, user, db)
     chapter = await _chapter_text(db, book.id, payload.chapter_id)
+    payload.speaker = _resolve_speaker(payload.speaker, payload.language_code)
 
     provider = get_provider()
     if payload.kind == "summary":
@@ -232,6 +317,10 @@ async def generate_audio(
         # Store the summary under its cache key by hashing the key text.
         text_for_hash = cache_key
         segments = _split_for_tts(speak_text)
+        try:
+            segments = await _localize_segments(segments, payload.language_code)
+        except AIError as exc:
+            raise AIUnavailableError(f"Translation for narration failed: {exc}") from exc
         rows = []
         for idx, segment in enumerate(segments):
             row = await _synthesise_segment(
@@ -253,6 +342,10 @@ async def generate_audio(
     segments = _split_for_tts(chapter.content)
     if not segments:
         raise ValidationAppError("This chapter has no readable text")
+    try:
+        segments = await _localize_segments(segments, payload.language_code)
+    except AIError as exc:
+        raise AIUnavailableError(f"Translation for narration failed: {exc}") from exc
 
     # Fetch TTS for cache misses in parallel (4 at a time) so long chapters
     # fit serverless time limits; DB writes stay sequential below.
@@ -331,7 +424,9 @@ async def generate_podcast(
 ):
     book = await _owned_book(payload.book_id, user, db)
     chapter = await _chapter_text(db, book.id, payload.chapter_id)
-    speakers = [s for s in payload.speakers if s] or ["simran_en_customer"]
+    speakers = [
+        _resolve_speaker(s, payload.language_code) for s in payload.speakers if s
+    ] or ["simran_en_customer"]
 
     existing = (
         (
@@ -391,7 +486,13 @@ async def generate_podcast(
             continue
         speaker_idx = int(line.get("speaker") or 0)
         speaker = speakers[speaker_idx % len(speakers)]
-        for sub_idx, segment in enumerate(_split_for_tts(str(line["text"]))):
+        try:
+            localized = await _localize_segments(
+                _split_for_tts(str(line["text"])), payload.language_code
+            )
+        except AIError as exc:
+            raise AIUnavailableError(f"Translation for narration failed: {exc}") from exc
+        for sub_idx, segment in enumerate(localized):
             row = await _synthesise_segment(
                 db,
                 user_id=user.id,

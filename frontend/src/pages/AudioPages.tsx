@@ -31,12 +31,63 @@ interface AudioRow {
   created_at: string;
 }
 
-const SPEAKERS = [
-  { value: "simran_en_customer", label: "Simran (female, EN)" },
-  { value: "gangotri_en_innovation", label: "Gangotri (female, EN)" },
-  { value: "ananya_en_female", label: "Ananya (female, EN)" },
-  { value: "kavya_en_female", label: "Kavya (female, EN)" },
-];
+// Bulbul voices are language-specific — each language offers its own
+// verified speakers (ids from bulbul:v4-flash). Selecting a language
+// resets the voice to that language's first/default speaker.
+const SPEAKERS_BY_LANG: Record<string, Array<{ value: string; label: string }>> = {
+  "en-IN": [
+    { value: "simran_en_customer", label: "Simran (female)" },
+    { value: "dev_en_conversational", label: "Dev (male)" },
+    { value: "shubh_en_narration", label: "Shubh (male narration)" },
+    { value: "ishita_en_stories", label: "Ishita (female, stories)" },
+  ],
+  "hi-IN": [
+    { value: "kavya_hi_conversational", label: "Kavya (female)" },
+    { value: "kabir_hi_conversational", label: "Kabir (male)" },
+    { value: "rahul_hi_conversational", label: "Rahul (male)" },
+  ],
+  "bn-IN": [
+    { value: "roopa_bn_conversational", label: "Roopa (female)" },
+    { value: "arnab_bn_conversation", label: "Arnab (male)" },
+  ],
+  "ta-IN": [
+    { value: "meenakshi_ta_narration", label: "Meenakshi (female)" },
+    { value: "vijay_ta_narration", label: "Vijay (male)" },
+    { value: "gokul_ta_narration", label: "Gokul (male)" },
+  ],
+  "te-IN": [
+    { value: "kavitha_te_narration", label: "Kavitha (female)" },
+    { value: "tarun_te_narration", label: "Tarun (male)" },
+    { value: "lavanya_te_narration", label: "Lavanya (female)" },
+  ],
+  "mr-IN": [
+    { value: "mrunal_mr_narration", label: "Mrunal (female)" },
+    { value: "soham_mr_narration", label: "Soham (male)" },
+    { value: "nilesh_mr_conversation", label: "Nilesh (male)" },
+  ],
+  "gu-IN": [
+    { value: "pooja_gu_conversational", label: "Pooja (female)" },
+    { value: "bhavik_gu_conversation", label: "Bhavik (male)" },
+  ],
+  "kn-IN": [
+    { value: "chaitra_kn_narration", label: "Chaitra (female)" },
+    { value: "prajwal_kn_narration", label: "Prajwal (male)" },
+  ],
+  "ml-IN": [
+    { value: "anagha_ml_companion", label: "Anagha (female)" },
+    { value: "midhun_ml_companion", label: "Midhun (male)" },
+  ],
+  "pa-IN": [
+    { value: "harpreet_pa_narration", label: "Harpreet (narration)" },
+    { value: "anand_pa_conversation", label: "Anand (male)" },
+  ],
+  "od-IN": [
+    { value: "kavya_hi_conversational", label: "Kavya (Hindi voice)" },
+    { value: "kabir_hi_conversational", label: "Kabir (Hindi voice)" },
+  ],
+};
+
+const SPEAKERS = SPEAKERS_BY_LANG["en-IN"];
 
 function AudioPlayer({ row }: { row: AudioRow }) {
   const [src, setSrc] = useState<string | null>(null);
@@ -199,7 +250,7 @@ export function AudiobooksPage() {
     <div>
       <PageHeader
         title="Audiobooks & podcasts"
-        subtitle="Chapter narration or a two-host podcast, generated with Sarvam Bulbul and cached — identical text is never synthesised twice."
+        subtitle="Chapter narration or a two-host podcast in English or any Indian language — the text is translated first, then spoken by a native Bulbul voice. Identical requests are cached, never synthesised twice."
       />
 
       {error ? <div className="mb-4"><ErrorBox message={error} /></div> : null}
@@ -231,13 +282,22 @@ export function AudiobooksPage() {
           </Field>
           <Field label="Voice">
             <select className={inputCls} value={speaker} onChange={(e) => setSpeaker(e.target.value)}>
-              {SPEAKERS.map((s) => (
+              {(SPEAKERS_BY_LANG[language] || SPEAKERS).map((s) => (
                 <option key={s.value} value={s.value}>{s.label}</option>
               ))}
             </select>
           </Field>
           <Field label="Language">
-            <select className={inputCls} value={language} onChange={(e) => setLanguage(e.target.value)}>
+            <select
+              className={inputCls}
+              value={language}
+              onChange={(e) => {
+                const next = e.target.value;
+                setLanguage(next);
+                const opts = SPEAKERS_BY_LANG[next];
+                if (opts && opts.length > 0) setSpeaker(opts[0].value);
+              }}
+            >
               <option value="en-IN">English</option>
               <option value="hi-IN">Hindi</option>
               <option value="bn-IN">Bengali</option>
