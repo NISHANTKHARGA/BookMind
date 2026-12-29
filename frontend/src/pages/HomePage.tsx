@@ -69,6 +69,11 @@ export default function HomePage() {
               Powered by Sarvam AI — 105B chat, Bulbul text-to-speech, Saaras speech-to-text,
               Mayura translation and EmbeddingGemma retrieval.
             </p>
+            <p className="mt-2 text-xs text-inksoft">
+              Judges: try the seeded demo account on the{" "}
+              <Link to="/login" className="font-semibold text-claydark hover:underline">sign-in page</Link>{" "}
+              — no registration needed.
+            </p>
           </motion.div>
 
           <motion.div

@@ -68,6 +68,24 @@ export function LoginPage() {
           {busy ? "Signing in…" : "Sign in"}
         </button>
       </form>
+      <div className="mt-5 rounded-2xl border border-clay/30 bg-parchment/70 px-4 py-3 text-sm">
+        <p className="font-semibold text-ink">Demo account for judges</p>
+        <p className="mt-1 text-inksoft">
+          Email: <code className="font-semibold text-ink">bookmind.demo@example.com</code>
+          <br />
+          Password: <code className="font-semibold text-ink">DemoBook123!</code>
+        </p>
+        <button
+          type="button"
+          className="mt-2 text-xs font-bold text-claydark hover:underline"
+          onClick={() => {
+            setEmail("bookmind.demo@example.com");
+            setPassword("DemoBook123!");
+          }}
+        >
+          Use demo credentials
+        </button>
+      </div>
     </AuthShell>
   );
 }
